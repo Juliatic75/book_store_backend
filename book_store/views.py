@@ -1,12 +1,13 @@
+from django.db import transaction
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 from django.contrib.auth import authenticate
 from rest_framework.authtoken.models import Token
-from django.db.models import Exists, OuterRef, Value, BooleanField
+from django.db.models import Q, Exists, OuterRef, Value, BooleanField
 from django.shortcuts import get_object_or_404
-from .models import Product, Event, User, Review, Favorite, Cart, CartItem, Coffee
+from .models import Product, Event, EventDate, User, Review, Favorite, Cart, CartItem, Coffee, Order, OrderItem
 from .serializers import (
     ProductSerializer,
     EventSerializer,
@@ -15,7 +16,121 @@ from .serializers import (
     CartItemSerializer,
     CartSerializer,
     CoffeeSerializer,
+    OrderCreateSerializer,
+    OrderSerializer,
 )
+
+@api_view(['POST'])
+def create_order(request):
+    """
+    Оформление заказа из текущей корзины по конкретному типу (book или event).
+    JSON на вход:
+    {
+        "email": "user@example.com",
+        "phone": "+79991112233",
+        "checkout_type": "book"     <-- или "event"
+    }
+    """
+    serializer = OrderCreateSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    email = serializer.validated_data['email']
+    phone = serializer.validated_data['phone']
+    checkout_type = serializer.validated_data['checkout_type']
+
+    try:
+        cart = _get_or_create_cart(request)
+    except ValueError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    # ВАЖНО: Фильтруем элементы корзины только по выбранному типу для этого заказа
+    cart_items = cart.items.filter(item_type=checkout_type)
+
+    if not cart_items.exists():
+        return Response(
+            {'error': f'В корзине нет товаров типа "{checkout_type}" для оформления'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    with transaction.atomic():
+        # Создаем общую шапку заказа
+        order = Order.objects.create(
+            user=request.user if request.user.is_authenticated else None,
+            email=email,
+            phone=phone,
+            total_price=0,
+            status='pending'
+        )
+
+        total_price = 0
+
+        # Обрабатываем только выбранный тип
+        for item in cart_items:
+            if item.item_type == 'book':
+                product = get_object_or_404(Product, id=item.item_id)
+                price = product.price
+                title = product.title
+
+            elif item.item_type == 'event':
+                event_date = get_object_or_404(EventDate, id=item.event_date_id)
+                event = event_date.event
+                price = event.price
+                title = f"{event.title} — {event_date.event_date}"
+            else:
+                continue
+
+            item_total = price * item.quantity
+            total_price += item_total
+
+            OrderItem.objects.create(
+                order=order,
+                item_type=item.item_type,
+                item_id=item.item_id,
+                event_date_id=item.event_date_id if item.item_type == 'event' else None,
+                title=title,
+                price=price,
+                quantity=item.quantity
+            )
+
+        # Записываем посчитанную сумму именно для этой группы товаров
+        order.total_price = total_price
+        order.save()
+
+        # Удаляем из корзины только те товары, которые вошли в этот заказ
+        # Все остальные типы товаров останутся нетронутыми
+        cart_items.delete()
+
+    return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def my_orders(request):
+    """
+    Список заказов текущего пользователя с позициями каждого заказа.
+    Доступно только авторизованным пользователям.
+    """
+    limit = int(request.query_params.get('limit', 10))
+    offset = int(request.query_params.get('offset', 0))
+
+    queryset = (
+        Order.objects.filter(user=request.user)
+        .prefetch_related('items')
+        .order_by('-created_at')
+    )
+    total = queryset.count()
+    orders = queryset[offset:offset + limit]
+
+    serializer = OrderSerializer(orders, many=True)
+    return Response({
+        'total': total,
+        'limit': limit,
+        'offset': offset,
+        'next_offset': offset + limit if offset + limit < total else None,
+        'results': serializer.data,
+    }, status=status.HTTP_200_OK)
+
 
 # PRODUCT
 @api_view(['GET'])
@@ -26,25 +141,40 @@ def product_detail(request, pk):
 
 @api_view(['GET'])
 def product_list(request):
-    # Получаем параметры из запроса
-    limit = int(request.query_params.get('limit', 10))    # по умолчанию 10
-    offset = int(request.query_params.get('offset', 0))   # по умолчанию 0
+    # Параметры пагинации
+    limit = int(request.query_params.get('limit', 10))
+    offset = int(request.query_params.get('offset', 0))
+
+    # Параметры фильтрации
     genres = request.query_params.getlist('genre')
     ids = request.query_params.getlist('id')
+    search = request.query_params.get('search', '').strip()
 
     # Базовый queryset (сортировка по убыванию created_at)
     queryset = Product.objects.all().order_by('-created_at')
 
+    # Поиск по названию книги или имени автора
+    if search:
+        queryset = queryset.filter(
+            Q(title__icontains=search) |
+            Q(author__name__icontains=search)
+        )
+
+    # Фильтр по жанрам
     if genres:
         queryset = queryset.filter(genre__in=genres)
 
+    # Фильтр по ID
     if ids:
         queryset = queryset.filter(id__in=ids)
 
+    # Аннотация «избранное»
     user = request.user
     if user.is_authenticated:
         queryset = queryset.annotate(
-            is_favorite=Exists(Favorite.objects.filter(user=user, product=OuterRef('pk')))
+            is_favorite=Exists(
+                Favorite.objects.filter(user=user, product=OuterRef('pk'))
+            )
         )
     else:
         queryset = queryset.annotate(
@@ -54,13 +184,13 @@ def product_list(request):
     # Общее количество записей (до пагинации)
     total = queryset.count()
 
-    # Применяем пагинацию (limit/offset)
+    # Применяем пагинацию
     products = queryset[offset:offset + limit]
 
-    # Сериализуем полученные объекты
+    # Сериализация
     serializer = ProductSerializer(products, many=True)
 
-    # Формируем ответ с мета-информацией
+    # Ответ с мета-информацией
     return Response({
         'total': total,
         'limit': limit,
@@ -340,22 +470,32 @@ def add_to_cart(request):
     if not item_type or not item_id:
         return Response({'error': 'item_type and item_id required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Проверяем, существует ли товар/событие
+    # Проверяем, существует ли товар/дата ивента
+    event_date_id = None
     if item_type == 'book':
         if not Product.objects.filter(id=item_id).exists():
             return Response({'error': 'Book not found'}, status=status.HTTP_404_NOT_FOUND)
     elif item_type == 'event':
-        if not Event.objects.filter(id=item_id).exists():
-            return Response({'error': 'Event not found'}, status=status.HTTP_404_NOT_FOUND)
+        # item_id с фронтенда — это id EventDate (конкретный сеанс)
+        try:
+            event_date = EventDate.objects.select_related('event').get(id=item_id)
+        except EventDate.DoesNotExist:
+            return Response({'error': 'Event date not found'}, status=status.HTTP_404_NOT_FOUND)
+        event_date_id = event_date.id
+        item_id = event_date.event_id
     else:
         return Response({'error': 'item_type must be "book" or "event"'}, status=status.HTTP_400_BAD_REQUEST)
 
     # Ищем существующий элемент в корзине
+    lookup = {'cart': cart, 'item_type': item_type}
+    if item_type == 'event':
+        lookup['event_date_id'] = event_date_id
+    else:
+        lookup['item_id'] = item_id
+
     cart_item, created = CartItem.objects.get_or_create(
-        cart=cart,
-        item_type=item_type,
-        item_id=item_id,
-        defaults={'quantity': quantity}
+        **lookup,
+        defaults={'item_id': item_id, 'quantity': quantity}
     )
     if not created:
         cart_item.quantity += quantity
@@ -420,11 +560,13 @@ def merge_cart(request):
     user_cart, _ = Cart.objects.get_or_create(user=request.user)
 
     for item in guest_cart.items.all():
-        existing_item = CartItem.objects.filter(
-            cart=user_cart,
-            item_type=item.item_type,
-            item_id=item.item_id
-        ).first()
+        lookup = {'cart': user_cart, 'item_type': item.item_type}
+        if item.item_type == 'event':
+            lookup['event_date_id'] = item.event_date_id
+        else:
+            lookup['item_id'] = item.item_id
+
+        existing_item = CartItem.objects.filter(**lookup).first()
         if existing_item:
             existing_item.quantity += item.quantity
             existing_item.save()

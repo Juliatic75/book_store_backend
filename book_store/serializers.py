@@ -1,5 +1,52 @@
 from rest_framework import serializers
-from .models import Product, Review, Event, User, Cart, CartItem, Coffee, EventDate
+from .models import Product, Review, Event, User, Cart, CartItem, Coffee, EventDate, Order, OrderItem
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    image_url = serializers.SerializerMethodField()
+    genre = serializers.SerializerMethodField()
+    author = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrderItem
+        fields = [
+            'id', 'item_type', 'item_id', 'event_date_id',
+            'title', 'price', 'quantity', 'image_url', 'genre', 'author',
+        ]
+        read_only_fields = ['id']
+
+    def _get_book_product(self, obj):
+        if obj.item_type != 'book':
+            return None
+        if not hasattr(obj, '_book_product'):
+            obj._book_product = Product.objects.select_related('author').filter(id=obj.item_id).first()
+        return obj._book_product
+
+    def get_image_url(self, obj):
+        product = self._get_book_product(obj)
+        return product.image_url if product else None
+
+    def get_genre(self, obj):
+        product = self._get_book_product(obj)
+        return product.genre if product else None
+
+    def get_author(self, obj):
+        product = self._get_book_product(obj)
+        return product.author.name if product and product.author else None
+
+class OrderSerializer(serializers.ModelSerializer):
+    items = OrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = ['id', 'user', 'email', 'phone', 'total_price', 'status', 'created_at', 'items']
+        read_only_fields = ['id', 'user', 'total_price', 'status', 'created_at']
+
+class OrderCreateSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    phone = serializers.CharField(max_length=20)
+    # Новое поле для разделения флоу оформления
+    checkout_type = serializers.ChoiceField(choices=[('book', 'Книги'), ('event', 'Ивенты')])
+    session_id = serializers.CharField(required=False, allow_null=True, allow_blank=True)
 
 class EventDateSerializer(serializers.ModelSerializer):
     class Meta:
@@ -56,26 +103,35 @@ class UserSerializer(serializers.ModelSerializer):
         return user
 
 class CartItemSerializer(serializers.ModelSerializer):
+    product = serializers.SerializerMethodField()
+    event = serializers.SerializerMethodField()
+    event_date = serializers.SerializerMethodField()
+
     class Meta:
         model = CartItem
-        fields = ['id', 'item_type', 'item_id', 'quantity', 'cart']
-        read_only_fields = ['id', 'cart']
+        fields = [
+            'id', 'item_type', 'item_id', 'event_date_id',
+            'quantity', 'cart', 'product', 'event', 'event_date',
+        ]
+        read_only_fields = ['id', 'cart', 'item_id', 'event_date_id', 'product', 'event', 'event_date']
 
-    def validate_item_id(self, value):
-        # Дополнительная проверка существования товара, если нужно
-        return value
+    def get_product(self, obj):
+        if obj.item_type != 'book':
+            return None
+        product = Product.objects.filter(id=obj.item_id).first()
+        return ProductSerializer(product).data if product else None
 
-    def validate(self, data):
-        # Проверка существования товара в зависимости от типа
-        item_type = data.get('item_type')
-        item_id = data.get('item_id')
-        if item_type == 'book':
-            if not Product.objects.filter(id=item_id).exists():
-                raise serializers.ValidationError("Товар (book) не найден")
-        elif item_type == 'event':
-            if not Event.objects.filter(id=item_id).exists():
-                raise serializers.ValidationError("Событие (event) не найдено")
-        return data
+    def get_event_date(self, obj):
+        if obj.item_type != 'event' or not obj.event_date_id:
+            return None
+        event_date = EventDate.objects.filter(id=obj.event_date_id).first()
+        return EventDateSerializer(event_date).data if event_date else None
+
+    def get_event(self, obj):
+        if obj.item_type != 'event':
+            return None
+        event = Event.objects.filter(id=obj.item_id).first()
+        return EventSerializer(event).data if event else None
 
 
 class CartSerializer(serializers.ModelSerializer):
